@@ -4,6 +4,7 @@ import logging
 import os
 import sys
 import threading
+import time
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
@@ -12,6 +13,8 @@ from typing import Any, Dict, Optional
 
 import paho.mqtt.client as mqtt
 from bleak import BleakScanner
+from bleak.backends.device import BLEDevice
+from bleak.backends.scanner import AdvertisementData
 from yalexs_ble import LockState, PushLock
 from yalexs_ble.const import ConnectionInfo, LockInfo
 from yalexs_ble.session import (
@@ -30,6 +33,11 @@ LOCK_KEY_INDEX_KEY = "handshakeKeyIndex"
 MQTT_USER_KEY = "mqtt_user"
 MQTT_PASSWORD_KEY = "mqtt_password"
 MQTT_BROKER_ADDRESS_KEY = "broker_address"
+
+AVAILABILITY_TOPIC = "yalexs/bridge/availability"
+# The lock advertises every few seconds. Nothing from it for this long means the
+# Bluetooth adapter has hung, or the lock is out of range or out of power.
+LOCK_SILENCE_LIMIT_SECONDS = 300
 
 VERSION = os.environ.get("APP_VERSION", "unknown")
 
@@ -70,7 +78,7 @@ class Yalexs2MqttBridge:
         self.mqtt_message: Optional[str] = None
         self.push_lock: Optional[PushLock] = None
         self.scanner: Optional[BleakScanner] = None
-        self.initialized = False
+        self._last_heard: Optional[float] = None
         self._loop: Optional[asyncio.AbstractEventLoop] = None
 
     def _load_config(self, path: str) -> Dict[str, Any]:
@@ -146,6 +154,7 @@ class Yalexs2MqttBridge:
     ) -> None:
         if reason_code == 0:
             client.subscribe(f"yalexs/{self.lock_config.serial}/set")
+            self._publish_availability()
         else:
             _LOGGER.fatal(f"MQTT connection error: {reason_code}")
             sys.exit(1)
@@ -156,14 +165,44 @@ class Yalexs2MqttBridge:
         )
         self.mqtt_client.on_message = self.on_mqtt_message
         self.mqtt_client.on_connect = self.on_mqtt_connect
+        # The broker publishes this if the bridge exits or loses its connection.
+        self.mqtt_client.will_set(AVAILABILITY_TOPIC, "offline", qos=1, retain=True)
         self.mqtt_client.connect_async(self.mqtt_config.broker_address)
         self.mqtt_client.loop_start()
-        self.mqtt_client.publish("yalexs/bridge/availability", "online", retain=True)
+
+    def is_healthy(self) -> bool:
+        """Whether the lock has been heard over Bluetooth recently."""
+        return (
+            self._last_heard is not None
+            and time.monotonic() - self._last_heard < LOCK_SILENCE_LIMIT_SECONDS
+        )
+
+    def _publish_availability(self) -> None:
+        self.mqtt_client.publish(
+            AVAILABILITY_TOPIC,
+            "online" if self.is_healthy() else "offline",
+            qos=1,
+            retain=True,
+        )
+
+    def _mark_heard(self) -> None:
+        was_healthy = self.is_healthy()
+        self._last_heard = time.monotonic()
+        if not was_healthy:
+            self._publish_availability()
+
+    def _on_advertisement(self, device: BLEDevice, ad: AdvertisementData) -> None:
+        if (
+            device.address.upper() == self.lock_config.address.upper()
+            or ad.local_name == self.lock_config.serial
+        ):
+            self._mark_heard()
+        self.push_lock.update_advertisement(device, ad)
 
     def _new_state_callback(
         self, new_state: LockState, lock_info: LockInfo, connection_info: ConnectionInfo
     ) -> None:
-        self.initialized = True
+        self._mark_heard()
         state_json = json.dumps(new_state, default=self._custom_asdict_factory)
         connection_json = json.dumps(
             connection_info, default=self._custom_asdict_factory
@@ -203,7 +242,7 @@ class Yalexs2MqttBridge:
 
         http_thread = threading.Thread(
             target=run_http_server,
-            args=(lambda: self.initialized,),
+            args=(self.is_healthy,),
             daemon=True,
         )
         http_thread.start()
@@ -214,7 +253,7 @@ class Yalexs2MqttBridge:
             key=self.lock_config.key,
             key_index=self.lock_config.key_index,
         )
-        self.scanner = BleakScanner(self.push_lock.update_advertisement)
+        self.scanner = BleakScanner(self._on_advertisement)
 
         cancel_callback = self.push_lock.register_callback(self._new_state_callback)
         cancel_connect = None
@@ -232,6 +271,11 @@ class Yalexs2MqttBridge:
                 self.push_lock.is_connected,
             )
             while True:
+                # Exit so the container restarts, which resets the adapter.
+                if self._last_heard is not None and not self.is_healthy():
+                    raise RuntimeError(
+                        f"nothing heard from the lock for {LOCK_SILENCE_LIMIT_SECONDS}s"
+                    )
                 done, pending = await asyncio.wait(
                     [asyncio.create_task(self.mqtt_command_event.wait())],
                     timeout=1.0,

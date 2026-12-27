@@ -42,12 +42,12 @@ The entire application lives in a single file: `yalexs2mqtt.py` (~254 lines).
 3. Creates a `PushLock` (yalexs-ble) and `BleakScanner`, then starts BLE scanning
 4. Registers `_new_state_callback` — fires on any lock state change, publishes JSON to `yalexs/{SERIAL}/currentValue` (retained)
 5. Main loop polls for MQTT commands using `asyncio.Event` with 1s timeout
-6. Health check HTTP server runs on `:8080/health` in a daemon thread
+6. Health check HTTP server runs on `:8080/health` in a daemon thread: 200 while the lock has been heard (advertisement or state update) within `LOCK_SILENCE_LIMIT_SECONDS`, else 503. Past that limit the bridge exits so the container restarts and resets the adapter
 
 **MQTT topics:**
 - Subscribe: `yalexs/{SERIAL}/set`
 - Publish state: `yalexs/{SERIAL}/currentValue` (retained)
-- Bridge availability: `yalexs/bridge/availability` (`online`/`offline`, retained)
+- Bridge availability: `yalexs/bridge/availability` (`online`/`offline`, retained). `online` means the lock was heard over Bluetooth in the last 5 minutes; `offline` is also the MQTT last will.
 
 **State JSON shape** (published on every lock state change):
 ```json
