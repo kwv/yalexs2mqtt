@@ -29,7 +29,7 @@ with (
             "mqtt_password": "test",
         },
     }
-    from yalexs2mqtt import DisconnectedError, Yalexs2MqttBridge
+    from yalexs2mqtt import DisconnectedError, Yalexs2MqttBridge, create_scanner
 
 
 # These stand-ins use autospec=True so they are built from the *installed*
@@ -304,3 +304,56 @@ async def test_a_silent_lock_ends_the_bridge(
         await asyncio.wait_for(bridge.run(), timeout=5)
     mock_exit.assert_called_once_with(1)
     mock_scanner.stop.assert_awaited_once()
+
+
+@pytest.mark.parametrize("value", [None, "", "active"])
+def test_scanning_is_active_by_default(monkeypatch, value):
+    monkeypatch.delenv("SCAN_MODE", raising=False)
+    if value is not None:
+        monkeypatch.setenv("SCAN_MODE", value)
+    callback = MagicMock()
+    with patch("yalexs2mqtt.BleakScanner", autospec=True) as scanner:
+        create_scanner(callback)
+    scanner.assert_called_once_with(callback)
+
+
+def test_passive_scanning_matches_the_lock_manufacturer(monkeypatch):
+    monkeypatch.setenv("SCAN_MODE", "passive")
+    callback = MagicMock()
+    with patch("yalexs2mqtt.BleakScanner", autospec=True) as scanner:
+        create_scanner(callback)
+    scanner.assert_called_once_with(
+        callback,
+        scanning_mode="passive",
+        # 0xFF is manufacturer data, which starts with the ID in little endian.
+        bluez={"or_patterns": [(0, 0xFF, b"\xd1\x01")]},
+    )
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="BlueZ is Linux only")
+def test_installed_bleak_accepts_the_passive_settings(monkeypatch):
+    monkeypatch.setenv("SCAN_MODE", "passive")
+    create_scanner(MagicMock())
+
+
+def test_unknown_scan_mode_stops_the_bridge(monkeypatch):
+    monkeypatch.setenv("SCAN_MODE", "pasive")
+    with pytest.raises(SystemExit):
+        create_scanner(MagicMock())
+
+
+@pytest.mark.asyncio
+async def test_bridge_uses_the_configured_scan_mode(
+    bridge, mock_push_lock, monkeypatch
+):
+    monkeypatch.setenv("SCAN_MODE", "passive")
+    mock_push_lock.start.side_effect = DisconnectedError("stop here")
+    with (
+        patch("yalexs2mqtt.BleakScanner", autospec=True) as scanner,
+        patch("sys.exit"),
+        patch("yalexs2mqtt.run_http_server"),
+    ):
+        await bridge.run()
+    assert scanner.call_args.args == (bridge._on_advertisement,)
+    assert scanner.call_args.kwargs["scanning_mode"] == "passive"
+    scanner.return_value.start.assert_awaited_once()

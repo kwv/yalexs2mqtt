@@ -13,10 +13,12 @@ from typing import Any, Dict, Optional
 
 import paho.mqtt.client as mqtt
 from bleak import BleakScanner
+from bleak.args.bluez import OrPattern
+from bleak.assigned_numbers import AdvertisementDataType
 from bleak.backends.device import BLEDevice
 from bleak.backends.scanner import AdvertisementData
 from yalexs_ble import LockState, PushLock
-from yalexs_ble.const import ConnectionInfo, LockInfo
+from yalexs_ble.const import YALE_MFR_ID, ConnectionInfo, LockInfo
 from yalexs_ble.session import (
     DisconnectedError,
     OperationFailedError,
@@ -38,6 +40,12 @@ AVAILABILITY_TOPIC = "yalexs/bridge/availability"
 # The lock advertises every few seconds. Nothing from it for this long means the
 # Bluetooth adapter has hung, or the lock is out of range or out of power.
 LOCK_SILENCE_LIMIT_SECONDS = 300
+
+# "active" asks every device in range for more details and restarts the scan about
+# every 10 seconds. "passive" only listens, for broadcasts from Yale/August locks.
+# entrypoint.sh reads the same variable to start bluetoothd with what passive needs.
+SCAN_MODE_ENV = "SCAN_MODE"
+SCAN_MODES = ("active", "passive")
 
 VERSION = os.environ.get("APP_VERSION", "unknown")
 
@@ -65,6 +73,31 @@ class MqttConfig:
     user: str
     password: str
     broker_address: str
+
+
+def create_scanner(detection_callback) -> BleakScanner:
+    """Build the scanner for SCAN_MODE ("active" if unset or empty).
+
+    Passive scans don't receive the lock's name, so the lock is then recognized
+    only by its bluetoothAddress.
+    """
+    mode = os.environ.get(SCAN_MODE_ENV) or "active"
+    if mode not in SCAN_MODES:
+        _LOGGER.fatal(f"{SCAN_MODE_ENV} must be one of {SCAN_MODES}, not {mode!r}")
+        sys.exit(1)
+    _LOGGER.info("Scan mode: %s", mode)
+    if mode == "active":
+        return BleakScanner(detection_callback)
+    lock_broadcast = OrPattern(
+        0,
+        AdvertisementDataType.MANUFACTURER_SPECIFIC_DATA,
+        YALE_MFR_ID.to_bytes(2, "little"),
+    )
+    return BleakScanner(
+        detection_callback,
+        scanning_mode="passive",
+        bluez={"or_patterns": [lock_broadcast]},
+    )
 
 
 class Yalexs2MqttBridge:
@@ -253,7 +286,7 @@ class Yalexs2MqttBridge:
             key=self.lock_config.key,
             key_index=self.lock_config.key_index,
         )
-        self.scanner = BleakScanner(self._on_advertisement)
+        self.scanner = create_scanner(self._on_advertisement)
 
         cancel_callback = self.push_lock.register_callback(self._new_state_callback)
         cancel_connect = None
