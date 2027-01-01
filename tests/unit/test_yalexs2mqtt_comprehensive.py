@@ -6,6 +6,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from dbus_fast import MessageType
+from yalexs_ble import PushLock
+from yalexs_ble.activity_log import parse_log_event_packet
 from yalexs_ble.const import OperationError
 from yalexs_ble.session import OperationFailedError, OperationIncompleteError
 
@@ -31,10 +33,14 @@ with (
         },
     }
     from yalexs2mqtt import (
+        LOG_RETRY_MAX_SECONDS,
+        LOG_RETRY_MIN_SECONDS,
+        ActivityLogReader,
         DisconnectedError,
         LockMonitor,
         Yalexs2MqttBridge,
         create_scanner,
+        get_read_activity_log,
         get_scan_mode,
     )
 
@@ -416,3 +422,155 @@ async def test_only_passive_mode_uses_the_monitor(
     else:
         monitor.assert_not_called()
     mock_scanner.start.assert_awaited_once()
+
+
+def flag(value):
+    return MagicMock(manufacturer_data={465: value})
+
+
+@pytest.fixture
+def reader(clock):
+    push_lock = MagicMock(spec=PushLock, is_connected=False)
+    reader = ActivityLogReader(push_lock)
+    reader.start()
+    push_lock.register_log_record_callback.reset_mock()
+    return reader
+
+
+def reads(reader):
+    """How many times the log was asked for since the last call."""
+    register = reader._push_lock.register_log_record_callback
+    count = register.call_count
+    register.reset_mock()
+    return count
+
+
+@pytest.mark.parametrize(
+    "value, expected", [(None, False), ("", False), ("true", True), ("False", False)]
+)
+def test_activity_log_is_left_alone_unless_enabled(monkeypatch, value, expected):
+    monkeypatch.delenv("READ_ACTIVITY_LOG", raising=False)
+    if value is not None:
+        monkeypatch.setenv("READ_ACTIVITY_LOG", value)
+    assert get_read_activity_log() is expected
+
+
+def test_unknown_activity_log_setting_stops_the_bridge(monkeypatch):
+    monkeypatch.setenv("READ_ACTIVITY_LOG", "yes")
+    with pytest.raises(SystemExit):
+        get_read_activity_log()
+
+
+def test_log_is_read_when_the_flag_turns_on(reader):
+    reader.on_broadcast(flag(b"\x01"))
+    assert reads(reader) == 0  # start() already asked
+    reader.on_broadcast(flag(b"\x00"))
+    assert reads(reader) == 0
+    reader.on_broadcast(flag(b"\x01"))
+    reader.on_broadcast(flag(b"\x01"))
+    assert reads(reader) == 1
+
+
+@pytest.mark.parametrize("other", [{}, {465: bytes(18)}])
+def test_the_flag_is_also_read_under_the_assa_abloy_id(reader, other):
+    for value in (b"\x00", b"\x01"):
+        reader.on_broadcast(MagicMock(manufacturer_data={**other, 302: value}))
+    assert reads(reader) == 1
+
+
+def test_only_the_one_byte_value_is_the_flag(reader):
+    reader.on_broadcast(flag(b"\x00"))
+    reader.on_broadcast(flag(b"\x01\x00" + bytes(16)))
+    reader.on_broadcast(MagicMock(manufacturer_data={}))
+    assert reads(reader) == 0
+
+
+def test_a_flag_that_stays_on_is_retried_less_and_less_often(reader, clock):
+    reader.on_broadcast(flag(b"\x01"))
+    wait = LOG_RETRY_MIN_SECONDS
+    for _ in range(10):
+        clock.return_value += wait - 1
+        reader.retry_if_unread()
+        assert reads(reader) == 0
+        clock.return_value += 1
+        reader.retry_if_unread()
+        assert reads(reader) == 1
+        wait = min(wait * 2, LOG_RETRY_MAX_SECONDS)
+    assert wait == LOG_RETRY_MAX_SECONDS
+
+    reader.on_broadcast(flag(b"\x00"))
+    reader.on_broadcast(flag(b"\x01"))
+    assert reads(reader) == 1
+    clock.return_value += LOG_RETRY_MIN_SECONDS
+    reader.retry_if_unread()
+    assert reads(reader) == 1
+
+
+@pytest.mark.parametrize("value", [None, b"\x00"])
+def test_no_retry_without_unread_activity(reader, clock, value):
+    if value is not None:
+        reader.on_broadcast(flag(value))
+    clock.return_value += LOG_RETRY_MAX_SECONDS
+    reader.retry_if_unread()
+    assert reads(reader) == 0
+
+
+def test_no_retry_while_connected(reader, clock):
+    reader.on_broadcast(flag(b"\x01"))
+    reader._push_lock.is_connected = True
+    clock.return_value += LOG_RETRY_MAX_SECONDS
+    reader.retry_if_unread()
+    assert reads(reader) == 0
+
+
+@pytest.mark.asyncio
+async def test_installed_library_owes_a_read_each_time_it_is_asked():
+    push_lock = PushLock(address=LOCK_ADDRESS, key="00" * 16, key_index=1)
+    reader = ActivityLogReader(push_lock)
+    for _ in range(2):
+        push_lock._activity_drain_pending = False
+        reader.start()
+        assert push_lock._activity_drain_due()
+        assert len(push_lock._activity_callbacks) == 1
+    reader.stop()
+    assert not push_lock._activity_drain_due()
+
+
+@pytest.mark.asyncio
+async def test_entries_are_logged_without_the_end_marker(reader, caplog):
+    caplog.set_level("INFO")
+    for raw in (
+        "bb2d000d20f453346b030000000000000200",
+        "bb2d00828002000071742e6ba74b376b0200",
+    ):
+        await reader._on_record(parse_log_event_packet(bytes.fromhex(raw)), False)
+    (line,) = [r.getMessage() for r in caplog.records]
+    assert line.startswith("Lock activity: DoorStateChanged OPENED 2026-12-")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("setting, used", [("false", False), ("true", True)])
+async def test_bridge_reads_the_log_only_when_enabled(
+    bridge, mock_push_lock, mock_scanner, monkeypatch, setting, used
+):
+    monkeypatch.setenv("READ_ACTIVITY_LOG", setting)
+    mock_push_lock.start.side_effect = DisconnectedError("stop here")
+    with patch("sys.exit"), patch("yalexs2mqtt.run_http_server"):
+        await bridge.run()
+    register = mock_push_lock.register_log_record_callback
+    assert register.call_count == used
+    if used:
+        register.return_value.assert_called_once_with()
+
+
+def test_the_read_is_requested_before_the_library_sees_the_flag(bridge, clock):
+    order = MagicMock()
+    bridge.push_lock = order.push_lock
+    bridge.log_reader = order.log_reader
+    for address in (LOCK_ADDRESS, "FF:FF:FF:FF:FF:FF"):
+        bridge._on_advertisement(MagicMock(address=address), MagicMock())
+    assert [c[0] for c in order.method_calls] == [
+        "log_reader.on_broadcast",
+        "push_lock.update_advertisement",
+        "push_lock.update_advertisement",
+    ]

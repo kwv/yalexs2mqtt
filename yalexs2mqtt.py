@@ -22,7 +22,14 @@ from dbus_fast.aio import MessageBus
 from dbus_fast.annotations import DBusObjectPath, DBusSignature, DBusStr
 from dbus_fast.service import ServiceInterface, dbus_method, dbus_property
 from yalexs_ble import LockState, PushLock
-from yalexs_ble.const import YALE_MFR_ID, ConnectionInfo, LockInfo
+from yalexs_ble.activity_log import LogRecord
+from yalexs_ble.const import (
+    LOG_TYPE_GET_LOG_ERROR,
+    YALE_MFR_ID,
+    YALE_MFR_IDS,
+    ConnectionInfo,
+    LockInfo,
+)
 from yalexs_ble.session import (
     DisconnectedError,
     OperationFailedError,
@@ -59,6 +66,13 @@ LOCK_BROADCAST = OrPattern(
 # The adapter entrypoint.sh resets.
 ADAPTER_PATH = "/org/bluez/hci0"
 
+# "true" reads the lock's activity log, which removes the entries from the lock.
+READ_ACTIVITY_LOG_ENV = "READ_ACTIVITY_LOG"
+# Waits before reading the log again while the lock still reports unread entries.
+# The wait doubles each time, because every read costs the lock a connection.
+LOG_RETRY_MIN_SECONDS = 30
+LOG_RETRY_MAX_SECONDS = 3600
+
 VERSION = os.environ.get("APP_VERSION", "unknown")
 
 # Set up logging
@@ -94,6 +108,15 @@ def get_scan_mode() -> str:
         _LOGGER.fatal(f"{SCAN_MODE_ENV} must be one of {SCAN_MODES}, not {mode!r}")
         sys.exit(1)
     return mode
+
+
+def get_read_activity_log() -> bool:
+    """READ_ACTIVITY_LOG from the environment, False if unset or empty."""
+    value = (os.environ.get(READ_ACTIVITY_LOG_ENV) or "false").lower()
+    if value not in ("true", "false"):
+        _LOGGER.fatal(f"{READ_ACTIVITY_LOG_ENV} must be true or false, not {value!r}")
+        sys.exit(1)
+    return value == "true"
 
 
 def create_scanner(mode: str, detection_callback) -> BleakScanner:
@@ -171,6 +194,79 @@ class LockMonitor(ServiceInterface):
         return [LOCK_BROADCAST]
 
 
+class ActivityLogReader:
+    """Keeps the lock's activity log empty, so its broadcasts announce new activity.
+
+    The lock broadcasts a one-byte flag: 1 while its log has unread entries, else 0.
+    PushLock connects when the flag changes, so a log left unread hides every later
+    change made at the lock. Reading an entry removes it from the lock.
+    """
+
+    def __init__(self, push_lock: PushLock):
+        self._push_lock = push_lock
+        self._unregister: Optional[Callable[[], None]] = None
+        # None until the lock's first broadcast.
+        self._unread: Optional[bool] = None
+        self._retry_wait = LOG_RETRY_MIN_SECONDS
+        self._retry_at = 0.0
+
+    def start(self) -> None:
+        """Ask PushLock to read the log on its next connection."""
+        self.stop()
+        self._unregister = self._push_lock.register_log_record_callback(self._on_record)
+        self._retry_at = time.monotonic() + self._retry_wait
+
+    def stop(self) -> None:
+        if self._unregister:
+            self._unregister()
+            self._unregister = None
+
+    def on_broadcast(self, ad: AdvertisementData) -> None:
+        """Note the flag in one of the lock's broadcasts.
+
+        Call before PushLock.update_advertisement, so that the connection it makes
+        for the same change also reads the log.
+        """
+        values = (ad.manufacturer_data.get(mfr_id) for mfr_id in YALE_MFR_IDS)
+        # Longer data is the lock's ID, not the flag.
+        data = next((value for value in values if value and len(value) == 1), None)
+        if data is None:
+            return
+        unread = data[0] == 1
+        if not unread:
+            self._retry_wait = LOG_RETRY_MIN_SECONDS
+        elif self._unread is False:
+            self.start()
+        self._unread = unread
+
+    def retry_if_unread(self) -> None:
+        """Read again if the flag is still set after the last read. Call regularly.
+
+        Covers a failed read, and activity logged between a read and the next
+        broadcast, when the flag never shows as 0.
+        """
+        if (
+            self._unread
+            and not self._push_lock.is_connected
+            and time.monotonic() >= self._retry_at
+        ):
+            self._retry_wait = min(self._retry_wait * 2, LOG_RETRY_MAX_SECONDS)
+            self.start()
+
+    async def _on_record(self, record: LogRecord, backlog: bool) -> None:
+        if record.log_type == LOG_TYPE_GET_LOG_ERROR:
+            return  # end of the log
+        # Only these fields: other record types can hold keypad codes.
+        details = []
+        for name in ("op_code", "current_lock_state", "current_door_state"):
+            value = getattr(record, name, None)
+            if value is not None:
+                details.append(getattr(value, "name", str(value)))
+        if (stamp := getattr(record, "time_stamp", None)) is not None:
+            details.append(datetime.fromtimestamp(stamp).isoformat())
+        _LOGGER.info("Lock activity: %s %s", type(record).__name__, " ".join(details))
+
+
 class Yalexs2MqttBridge:
     def __init__(self, config_path: str = "config/config.json"):
         self.config = self._load_config(config_path)
@@ -182,6 +278,7 @@ class Yalexs2MqttBridge:
         self.mqtt_message: Optional[str] = None
         self.push_lock: Optional[PushLock] = None
         self.scanner: Optional[BleakScanner] = None
+        self.log_reader: Optional[ActivityLogReader] = None
         self._last_heard: Optional[float] = None
         self._loop: Optional[asyncio.AbstractEventLoop] = None
 
@@ -301,6 +398,8 @@ class Yalexs2MqttBridge:
             or ad.local_name == self.lock_config.serial
         ):
             self._mark_heard()
+            if self.log_reader:
+                self.log_reader.on_broadcast(ad)
         self.push_lock.update_advertisement(device, ad)
 
     def _new_state_callback(
@@ -342,7 +441,9 @@ class Yalexs2MqttBridge:
     async def run(self) -> None:
         _LOGGER.info("yalexs2mqtt version %s starting", VERSION)
         scan_mode = get_scan_mode()
+        read_activity_log = get_read_activity_log()
         _LOGGER.info("Scan mode: %s", scan_mode)
+        _LOGGER.info("Read activity log: %s", read_activity_log)
         self._loop = asyncio.get_running_loop()
         await self.setup_mqtt()
 
@@ -360,6 +461,10 @@ class Yalexs2MqttBridge:
             key_index=self.lock_config.key_index,
         )
         self.scanner = create_scanner(scan_mode, self._on_advertisement)
+
+        if read_activity_log:
+            self.log_reader = ActivityLogReader(self.push_lock)
+            self.log_reader.start()
 
         cancel_callback = self.push_lock.register_callback(self._new_state_callback)
         cancel_connect = None
@@ -386,6 +491,8 @@ class Yalexs2MqttBridge:
                     raise RuntimeError(
                         f"nothing heard from the lock for {LOCK_SILENCE_LIMIT_SECONDS}s"
                     )
+                if self.log_reader:
+                    self.log_reader.retry_if_unread()
                 done, pending = await asyncio.wait(
                     [asyncio.create_task(self.mqtt_command_event.wait())],
                     timeout=1.0,
@@ -409,6 +516,8 @@ class Yalexs2MqttBridge:
             sys.exit(1)
         finally:
             cancel_callback()
+            if self.log_reader:
+                self.log_reader.stop()
             if cancel_connect:
                 cancel_connect()
             if stop_monitor:

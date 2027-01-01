@@ -64,6 +64,13 @@ Set the `SCAN_MODE` environment variable to choose how the bridge listens for th
 
 `passive` needs Linux 5.10 or later and the correct `bluetoothAddress` in `config.json`, because the lock's name isn't received.
 
+### Changes made at the lock
+Some locks announce a change made by hand, by keypad or by auto-lock only while their activity log is empty. If the reported state stays wrong after you turn the lock by hand, set the `READ_ACTIVITY_LOG` environment variable to `true` (default `false`). The bridge then reads the log whenever the lock reports new activity, and picks up the lock's state at the same time.
+
+**Reading the log permanently removes its entries from the lock.** The Yale and August apps can't show activity that the bridge has read. The bridge writes the kind of activity, the resulting state and the time to its own log (`docker logs`), and doesn't publish them to MQTT.
+
+The bridge connects only after activity, not on a timer. If the lock still reports unread activity after a read, the bridge tries again after 30 seconds, then waits longer each time, up to an hour.
+
 ### Running yalexs2mqtt
 #### Running with docker compose
 Modify [docker-compose.yml](./docker-compose.yml) to set the appropriate  architecture (`linux/arm64` or `linux/amd64` are available on [dockerhub](https://hub.docker.com/repository/docker/kwv4/yalexs2mqtt/general)) and ensure the path to the configuration file is correct.
