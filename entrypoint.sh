@@ -7,12 +7,18 @@ sudo mkdir -p /var/run/dbus
 sudo dbus-daemon --system --fork
 echo "Started dbus"
 
+# Passive scanning needs bluetoothd's experimental interfaces.
+BLUETOOTHD_ARGS=""
+if [ "$SCAN_MODE" = "passive" ]; then
+    BLUETOOTHD_ARGS="--experimental --configfile=/app/bluetoothd-passive.conf"
+fi
+
 # Start bluetoothd
 # Try to find bluetoothd path
 if [ -x /usr/libexec/bluetooth/bluetoothd ]; then
-    sudo /usr/libexec/bluetooth/bluetoothd &
+    sudo /usr/libexec/bluetooth/bluetoothd $BLUETOOTHD_ARGS &
 elif [ -x /usr/lib/bluetooth/bluetoothd ]; then
-    sudo /usr/lib/bluetooth/bluetoothd &
+    sudo /usr/lib/bluetooth/bluetoothd $BLUETOOTHD_ARGS &
 else
     echo "Could not find bluetoothd executable"
     exit 1

@@ -52,7 +52,7 @@ COPY --from=build-image /venv /venv
 
 # Copy application files
 COPY ./config/ /app/config/
-COPY ./yalexs2mqtt.py /app/
+COPY ./yalexs2mqtt.py ./bluetoothd-passive.conf /app/
 
 # Switch to user
 USER bluezuser

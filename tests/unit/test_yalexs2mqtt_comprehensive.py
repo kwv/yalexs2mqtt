@@ -5,6 +5,7 @@ import sys
 from unittest.mock import MagicMock, patch
 
 import pytest
+from dbus_fast import MessageType
 from yalexs_ble.const import OperationError
 from yalexs_ble.session import OperationFailedError, OperationIncompleteError
 
@@ -29,7 +30,13 @@ with (
             "mqtt_password": "test",
         },
     }
-    from yalexs2mqtt import DisconnectedError, Yalexs2MqttBridge
+    from yalexs2mqtt import (
+        DisconnectedError,
+        LockMonitor,
+        Yalexs2MqttBridge,
+        create_scanner,
+        get_scan_mode,
+    )
 
 
 # These stand-ins use autospec=True so they are built from the *installed*
@@ -304,3 +311,108 @@ async def test_a_silent_lock_ends_the_bridge(
         await asyncio.wait_for(bridge.run(), timeout=5)
     mock_exit.assert_called_once_with(1)
     mock_scanner.stop.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [(None, "active"), ("", "active"), ("active", "active"), ("passive", "passive")],
+)
+def test_scan_mode_is_active_unless_set(monkeypatch, value, expected):
+    monkeypatch.delenv("SCAN_MODE", raising=False)
+    if value is not None:
+        monkeypatch.setenv("SCAN_MODE", value)
+    assert get_scan_mode() == expected
+
+
+def test_unknown_scan_mode_stops_the_bridge(monkeypatch):
+    monkeypatch.setenv("SCAN_MODE", "pasive")
+    with pytest.raises(SystemExit):
+        get_scan_mode()
+
+
+def test_active_scanner_uses_the_defaults():
+    callback = MagicMock()
+    with patch("yalexs2mqtt.BleakScanner", autospec=True) as scanner:
+        create_scanner("active", callback)
+    scanner.assert_called_once_with(callback)
+
+
+def test_passive_scanner_matches_the_lock_manufacturer():
+    callback = MagicMock()
+    with patch("yalexs2mqtt.BleakScanner", autospec=True) as scanner:
+        create_scanner("passive", callback)
+    scanner.assert_called_once_with(
+        callback,
+        scanning_mode="passive",
+        # 0xFF is manufacturer data, which starts with the ID in little endian.
+        bluez={"or_patterns": [(0, 0xFF, b"\xd1\x01")]},
+    )
+
+
+def test_installed_bleak_accepts_the_passive_settings():
+    create_scanner("passive", MagicMock())
+
+
+@pytest.fixture
+def mock_bus():
+    with patch("yalexs2mqtt.MessageBus", autospec=True) as mock:
+        bus = mock.return_value
+        bus.connect.return_value = bus
+        yield bus
+
+
+def test_monitor_hears_only_the_lock():
+    heard = MagicMock()
+    monitor = LockMonitor("0a:1b:2c:3d:4e:5f", heard)
+    monitor.DeviceFound("/org/bluez/hci0/dev_FF_FF_FF_FF_FF_FF")
+    heard.assert_not_called()
+    monitor.DeviceFound("/org/bluez/hci0/dev_0A_1B_2C_3D_4E_5F")
+    heard.assert_called_once_with()
+
+
+@pytest.mark.asyncio
+async def test_monitor_registers_before_exporting(mock_bus):
+    mock_bus.call.return_value = MagicMock(message_type=MessageType.METHOD_RETURN)
+    monitor = LockMonitor(LOCK_ADDRESS, MagicMock())
+    stop = await monitor.start()
+
+    names = [c[0] for c in mock_bus.method_calls]
+    assert names.index("call") < names.index("export")
+    message = mock_bus.call.call_args.args[0]
+    assert (message.member, message.body) == ("RegisterMonitor", [LockMonitor.PATH])
+    mock_bus.export.assert_called_once_with(LockMonitor.PATH, monitor)
+    mock_bus.disconnect.assert_not_called()
+    stop()
+    mock_bus.disconnect.assert_called_once_with()
+
+
+@pytest.mark.asyncio
+async def test_refused_monitor_is_an_error(mock_bus):
+    mock_bus.call.return_value = MagicMock(
+        message_type=MessageType.ERROR, error_name="org.bluez.Error.Failed"
+    )
+    with pytest.raises(RuntimeError, match="org.bluez.Error.Failed"):
+        await LockMonitor(LOCK_ADDRESS, MagicMock()).start()
+    mock_bus.disconnect.assert_called_once_with()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode, monitored", [("active", False), ("passive", True)])
+async def test_only_passive_mode_uses_the_monitor(
+    bridge, mock_push_lock, mock_scanner, monkeypatch, mode, monitored
+):
+    monkeypatch.setenv("SCAN_MODE", mode)
+    mock_push_lock.start.side_effect = DisconnectedError("stop here")
+    with (
+        patch("yalexs2mqtt.LockMonitor", autospec=True) as monitor,
+        patch("sys.exit"),
+        patch("yalexs2mqtt.run_http_server"),
+    ):
+        stop = monitor.return_value.start.return_value = MagicMock()
+        await bridge.run()
+    if monitored:
+        monitor.assert_called_once_with(LOCK_ADDRESS, bridge._mark_heard)
+        stop.assert_called_once_with()
+    else:
+        monitor.assert_not_called()
+    mock_scanner.start.assert_awaited_once()
