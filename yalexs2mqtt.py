@@ -25,7 +25,6 @@ from yalexs_ble import LockState, PushLock
 from yalexs_ble.activity_log import LogRecord
 from yalexs_ble.const import (
     LOG_TYPE_GET_LOG_ERROR,
-    YALE_MFR_ID,
     YALE_MFR_IDS,
     ConnectionInfo,
     LockInfo,
@@ -52,17 +51,22 @@ AVAILABILITY_TOPIC = "yalexs/bridge/availability"
 # Bluetooth adapter has hung, or the lock is out of range or out of power.
 LOCK_SILENCE_LIMIT_SECONDS = 300
 
-# "active" asks every device in range for more details and restarts the scan about
-# every 10 seconds. "passive" only listens, for broadcasts from Yale/August locks.
-# entrypoint.sh reads the same variable to start bluetoothd with what passive needs.
+# "passive" only listens, for broadcasts from Yale/August locks. "active" asks every
+# device in range for more details and restarts the scan about every 10 seconds.
+# entrypoint.sh reads the same variable, with the same default, to start bluetoothd
+# with what passive needs.
 SCAN_MODE_ENV = "SCAN_MODE"
-SCAN_MODES = ("active", "passive")
+SCAN_MODES = ("passive", "active")
+DEFAULT_SCAN_MODE = "passive"
 # Manufacturer data starts with the manufacturer ID.
-LOCK_BROADCAST = OrPattern(
-    0,
-    AdvertisementDataType.MANUFACTURER_SPECIFIC_DATA,
-    YALE_MFR_ID.to_bytes(2, "little"),
-)
+LOCK_BROADCASTS = [
+    OrPattern(
+        0,
+        AdvertisementDataType.MANUFACTURER_SPECIFIC_DATA,
+        mfr_id.to_bytes(2, "little"),
+    )
+    for mfr_id in YALE_MFR_IDS
+]
 # The adapter entrypoint.sh resets.
 ADAPTER_PATH = "/org/bluez/hci0"
 
@@ -102,8 +106,8 @@ class MqttConfig:
 
 
 def get_scan_mode() -> str:
-    """SCAN_MODE from the environment, "active" if unset or empty."""
-    mode = os.environ.get(SCAN_MODE_ENV) or "active"
+    """SCAN_MODE from the environment, "passive" if unset or empty."""
+    mode = os.environ.get(SCAN_MODE_ENV) or DEFAULT_SCAN_MODE
     if mode not in SCAN_MODES:
         _LOGGER.fatal(f"{SCAN_MODE_ENV} must be one of {SCAN_MODES}, not {mode!r}")
         sys.exit(1)
@@ -130,7 +134,7 @@ def create_scanner(mode: str, detection_callback) -> BleakScanner:
     return BleakScanner(
         detection_callback,
         scanning_mode="passive",
-        bluez={"or_patterns": [LOCK_BROADCAST]},
+        bluez={"or_patterns": LOCK_BROADCASTS},
     )
 
 
@@ -191,7 +195,7 @@ class LockMonitor(ServiceInterface):
 
     @dbus_property(PropertyAccess.READ)
     def Patterns(self) -> Annotated[list[OrPattern], DBusSignature("a(yyay)")]:
-        return [LOCK_BROADCAST]
+        return LOCK_BROADCASTS
 
 
 class ActivityLogReader:
@@ -477,8 +481,9 @@ class Yalexs2MqttBridge:
                 stop_monitor = await monitor.start()
             cancel_connect = await self.push_lock.start()
             _LOGGER.info(
-                "Started, waiting for lock to be discovered with local_name: %s",
-                self.push_lock.local_name,
+                "Started, waiting for lock %s at %s",
+                self.lock_config.serial,
+                self.lock_config.address,
             )
             await self.push_lock.wait_for_first_update(10000)
             _LOGGER.info(
