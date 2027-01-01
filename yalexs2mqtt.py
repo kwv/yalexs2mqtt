@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from typing import Any, Dict, Optional
+from typing import Annotated, Any, Callable, Dict, Optional
 
 import paho.mqtt.client as mqtt
 from bleak import BleakScanner
@@ -17,6 +17,10 @@ from bleak.args.bluez import OrPattern
 from bleak.assigned_numbers import AdvertisementDataType
 from bleak.backends.device import BLEDevice
 from bleak.backends.scanner import AdvertisementData
+from dbus_fast import BusType, Message, MessageType, PropertyAccess
+from dbus_fast.aio import MessageBus
+from dbus_fast.annotations import DBusObjectPath, DBusSignature, DBusStr
+from dbus_fast.service import ServiceInterface, dbus_method, dbus_property
 from yalexs_ble import LockState, PushLock
 from yalexs_ble.const import YALE_MFR_ID, ConnectionInfo, LockInfo
 from yalexs_ble.session import (
@@ -46,6 +50,14 @@ LOCK_SILENCE_LIMIT_SECONDS = 300
 # entrypoint.sh reads the same variable to start bluetoothd with what passive needs.
 SCAN_MODE_ENV = "SCAN_MODE"
 SCAN_MODES = ("active", "passive")
+# Manufacturer data starts with the manufacturer ID.
+LOCK_BROADCAST = OrPattern(
+    0,
+    AdvertisementDataType.MANUFACTURER_SPECIFIC_DATA,
+    YALE_MFR_ID.to_bytes(2, "little"),
+)
+# The adapter entrypoint.sh resets.
+ADAPTER_PATH = "/org/bluez/hci0"
 
 VERSION = os.environ.get("APP_VERSION", "unknown")
 
@@ -75,29 +87,88 @@ class MqttConfig:
     broker_address: str
 
 
-def create_scanner(detection_callback) -> BleakScanner:
-    """Build the scanner for SCAN_MODE ("active" if unset or empty).
-
-    Passive scans don't receive the lock's name, so the lock is then recognized
-    only by its bluetoothAddress.
-    """
+def get_scan_mode() -> str:
+    """SCAN_MODE from the environment, "active" if unset or empty."""
     mode = os.environ.get(SCAN_MODE_ENV) or "active"
     if mode not in SCAN_MODES:
         _LOGGER.fatal(f"{SCAN_MODE_ENV} must be one of {SCAN_MODES}, not {mode!r}")
         sys.exit(1)
-    _LOGGER.info("Scan mode: %s", mode)
+    return mode
+
+
+def create_scanner(mode: str, detection_callback) -> BleakScanner:
+    """Build the scanner for a scan mode.
+
+    Passive scans don't receive the lock's name, so the lock is then recognized
+    only by its bluetoothAddress.
+    """
     if mode == "active":
         return BleakScanner(detection_callback)
-    lock_broadcast = OrPattern(
-        0,
-        AdvertisementDataType.MANUFACTURER_SPECIFIC_DATA,
-        YALE_MFR_ID.to_bytes(2, "little"),
-    )
     return BleakScanner(
         detection_callback,
         scanning_mode="passive",
-        bluez={"or_patterns": [lock_broadcast]},
+        bluez={"or_patterns": [LOCK_BROADCAST]},
     )
+
+
+class LockMonitor(ServiceInterface):
+    """Calls on_heard for every broadcast from the lock during a passive scan.
+
+    BlueZ announces a repeated, unchanged broadcast only by calling DeviceFound
+    here. BleakScanner ignores that call, so it reports only changes.
+    """
+
+    PATH = "/yalexs2mqtt/monitor"
+
+    def __init__(self, address: str, on_heard: Callable[[], None]):
+        super().__init__("org.bluez.AdvertisementMonitor1")
+        self._device = "/dev_" + address.upper().replace(":", "_")
+        self._on_heard = on_heard
+
+    async def start(self) -> Callable[[], None]:
+        """Register with BlueZ. Returns a function that stops the monitor."""
+        bus = await MessageBus(bus_type=BusType.SYSTEM).connect()
+        reply = await bus.call(
+            Message(
+                destination="org.bluez",
+                path=ADAPTER_PATH,
+                interface="org.bluez.AdvertisementMonitorManager1",
+                member="RegisterMonitor",
+                signature="o",
+                body=[self.PATH],
+            )
+        )
+        if reply.message_type == MessageType.ERROR:
+            bus.disconnect()
+            raise RuntimeError(f"BlueZ refused the lock monitor: {reply.error_name}")
+        # BlueZ only picks up monitors exported after registering.
+        bus.export(self.PATH, self)
+        return bus.disconnect
+
+    @dbus_method()
+    def Release(self) -> None:
+        pass
+
+    @dbus_method()
+    def Activate(self) -> None:
+        pass
+
+    @dbus_method()
+    def DeviceFound(self, device: DBusObjectPath) -> None:
+        if device.endswith(self._device):
+            self._on_heard()
+
+    @dbus_method()
+    def DeviceLost(self, device: DBusObjectPath) -> None:
+        pass
+
+    @dbus_property(PropertyAccess.READ)
+    def Type(self) -> DBusStr:
+        return "or_patterns"
+
+    @dbus_property(PropertyAccess.READ)
+    def Patterns(self) -> Annotated[list[OrPattern], DBusSignature("a(yyay)")]:
+        return [LOCK_BROADCAST]
 
 
 class Yalexs2MqttBridge:
@@ -270,6 +341,8 @@ class Yalexs2MqttBridge:
 
     async def run(self) -> None:
         _LOGGER.info("yalexs2mqtt version %s starting", VERSION)
+        scan_mode = get_scan_mode()
+        _LOGGER.info("Scan mode: %s", scan_mode)
         self._loop = asyncio.get_running_loop()
         await self.setup_mqtt()
 
@@ -286,13 +359,17 @@ class Yalexs2MqttBridge:
             key=self.lock_config.key,
             key_index=self.lock_config.key_index,
         )
-        self.scanner = create_scanner(self._on_advertisement)
+        self.scanner = create_scanner(scan_mode, self._on_advertisement)
 
         cancel_callback = self.push_lock.register_callback(self._new_state_callback)
         cancel_connect = None
+        stop_monitor = None
 
         try:
             await self.scanner.start()
+            if scan_mode == "passive":
+                monitor = LockMonitor(self.lock_config.address, self._mark_heard)
+                stop_monitor = await monitor.start()
             cancel_connect = await self.push_lock.start()
             _LOGGER.info(
                 "Started, waiting for lock to be discovered with local_name: %s",
@@ -334,6 +411,8 @@ class Yalexs2MqttBridge:
             cancel_callback()
             if cancel_connect:
                 cancel_connect()
+            if stop_monitor:
+                stop_monitor()
             if self.scanner:
                 await self.scanner.stop()
             _LOGGER.info("Cleanly exited.")
