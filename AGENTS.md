@@ -39,7 +39,7 @@ The entire application lives in a single file: `yalexs2mqtt.py` (~254 lines).
 **Main flow:**
 1. `Yalexs2MqttBridge` loads `config/config.json` into `LockConfig` and `MqttConfig` dataclasses
 2. Connects to MQTT broker, subscribes to `yalexs/{SERIAL}/set` for commands (`LOCK`, `UNLOCK`, `UPDATE`)
-3. Creates a `PushLock` (yalexs-ble) and `BleakScanner`, then starts BLE scanning. With `SCAN_MODE=passive` it also registers a `LockMonitor`: BlueZ announces unchanged broadcasts only to a monitor's `DeviceFound`, which bleak ignores, and without them a quiet lock looks offline
+3. Creates a `PushLock` (yalexs-ble) and `BleakScanner`, then starts BLE scanning. With `SCAN_MODE=passive` it also registers a `LockMonitor`: BlueZ announces unchanged broadcasts only to a monitor's `DeviceFound`, which bleak ignores, and without them a quiet lock looks offline. With `READ_ACTIVITY_LOG=true` an `ActivityLogReader` has `PushLock` read the lock's activity log, which removes the entries from the lock. Until the log is empty, the lock's broadcast flag stays at 1 and changes made by hand go unnoticed
 4. Registers `_new_state_callback` — fires on any lock state change, publishes JSON to `yalexs/{SERIAL}/currentValue` (retained)
 5. Main loop polls for MQTT commands using `asyncio.Event` with 1s timeout
 6. Health check HTTP server runs on `:8080/health` in a daemon thread: 200 while the lock has been heard (advertisement or state update) within `LOCK_SILENCE_LIMIT_SECONDS`, else 503. Past that limit the bridge exits so the container restarts and resets the adapter
