@@ -59,10 +59,10 @@ Set the `SCAN_MODE` environment variable to choose how the bridge listens for th
 
 | Value | Behavior |
 |---|---|
-| `active` (default) | Asks every Bluetooth device in range for more details, and restarts the scan about every 10 seconds. |
-| `passive` | Only listens, and only for Yale/August broadcasts (manufacturer ID 465). Lighter on the Bluetooth adapter. |
+| `passive` (default) | Only listens, and only for Yale/August broadcasts (manufacturer ID 465 or 302). Lighter on the Bluetooth adapter. |
+| `active` | Asks every Bluetooth device in range for more details, and restarts the scan about every 10 seconds. |
 
-`passive` needs Linux 5.10 or later and the correct `bluetoothAddress` in `config.json`, because the lock's name isn't received.
+`passive` needs Linux 5.10 or later and the correct `bluetoothAddress` in `config.json`, because the lock's name isn't received. If the bridge starts but never finds the lock, check the address, or set `SCAN_MODE=active`.
 
 ### Running yalexs2mqtt
 #### Running with docker compose

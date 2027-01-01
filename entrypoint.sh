@@ -9,7 +9,7 @@ echo "Started dbus"
 
 # Passive scanning needs bluetoothd's experimental interfaces.
 BLUETOOTHD_ARGS=""
-if [ "$SCAN_MODE" = "passive" ]; then
+if [ "${SCAN_MODE:-passive}" = "passive" ]; then
     BLUETOOTHD_ARGS="--experimental --configfile=/app/bluetoothd-passive.conf"
 fi
 
