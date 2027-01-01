@@ -471,6 +471,13 @@ def test_log_is_read_when_the_flag_turns_on(reader):
     assert reads(reader) == 1
 
 
+@pytest.mark.parametrize("other", [{}, {465: bytes(18)}])
+def test_the_flag_is_also_read_under_the_assa_abloy_id(reader, other):
+    for value in (b"\x00", b"\x01"):
+        reader.on_broadcast(MagicMock(manufacturer_data={**other, 302: value}))
+    assert reads(reader) == 1
+
+
 def test_only_the_one_byte_value_is_the_flag(reader):
     reader.on_broadcast(flag(b"\x00"))
     reader.on_broadcast(flag(b"\x01\x00" + bytes(16)))

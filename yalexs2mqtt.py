@@ -26,6 +26,7 @@ from yalexs_ble.activity_log import LogRecord
 from yalexs_ble.const import (
     LOG_TYPE_GET_LOG_ERROR,
     YALE_MFR_ID,
+    YALE_MFR_IDS,
     ConnectionInfo,
     LockInfo,
 )
@@ -226,9 +227,10 @@ class ActivityLogReader:
         Call before PushLock.update_advertisement, so that the connection it makes
         for the same change also reads the log.
         """
-        data = ad.manufacturer_data.get(YALE_MFR_ID)
+        values = (ad.manufacturer_data.get(mfr_id) for mfr_id in YALE_MFR_IDS)
         # Longer data is the lock's ID, not the flag.
-        if data is None or len(data) != 1:
+        data = next((value for value in values if value and len(value) == 1), None)
+        if data is None:
             return
         unread = data[0] == 1
         if not unread:
