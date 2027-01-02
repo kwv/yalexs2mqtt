@@ -37,25 +37,17 @@ pytest
 
 ## 🚀 Releasing a New Version
 
-The project uses **Git tags** to trigger automated Docker image builds and releases.
+Every merge to `main` is tested, tagged and published by CI as
+`kwv4/yalexs2mqtt:{version}` and `:latest` (amd64 + arm64). The PR title sets the version:
 
-### Steps to Publish a New Version
+| PR title | Release |
+|---|---|
+| `docs:`, `ci:`, `test:` | None |
+| `feat:` | Minor |
+| `!` before the colon, such as `feat!:` | Major |
+| Anything else | Patch |
 
-1.  Ensure your changes are committed to `main`.
-2.  Tag the commit with a semantic version (e.g., `v1.2.3`):
-    ``` sh
-    git tag v1.2.3
-    git push origin v1.2.3
-    ```
-
-### 🤖 CI/CD Automation
-
-The GitHub Actions workflow triggers on every push and pull request:
-
-- **Push to main / PRs**: Runs `pytest` and `flake8` linting.
-- **Tag Push**: Decodes the version from the tag, runs tests, and then builds and publishes the multi-arch Docker image:
-    - `kwv4/yalexs2mqtt:v1.2.3`
-    - `kwv4/yalexs2mqtt:latest`
+Pull requests run the same tests without publishing. Don't push version tags by hand.
 
 ### 🧹 Tag Cleanup
 The repository contains a weekly automated cleanup job (`docker-cleanup.yml`) that:

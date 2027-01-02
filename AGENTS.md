@@ -61,20 +61,16 @@ Enum values from yalexs-ble are serialized to their `.name` string via `_custom_
 
 ## Releasing
 
-Use `make bump-minor` (or `bump` / `bump-major`) to create a versioned release branch, tag, and PR to main:
-```sh
-make bump-minor   # v1.1.x → v1.2.0
-```
+Every merge to `main` is tested, tagged and published by CI as
+`kwv4/yalexs2mqtt:{version}` and `:latest` (amd64 + arm64). The PR title sets the version:
 
-This creates a `release-bump-*` branch, pushes it with the tag, and opens a PR. Once the PR is merged, **push the tag separately** to trigger the CI release job:
-```sh
-git push origin v1.2.0
-```
+| PR title | Release |
+|---|---|
+| `docs:`, `ci:`, `test:` | None |
+| `feat:` | Minor |
+| `!` before the colon, such as `feat!:` | Major |
+| Anything else | Patch |
 
-> **Important:** `make bump-minor` uses `git push --follow-tags`, which bundles the branch and tag in one push. GitHub does not reliably fire a separate tag-push event in that case, so the release workflow won't trigger automatically. Always push the tag as a separate step after merging.
-
-Dependency updates release themselves: `requirements.txt` is pinned, Dependabot opens one grouped pip PR per week, and merging it runs `auto-release.yml`, which tags the next patch version and starts the release build via `gh workflow run`.
-
-CI publishes `kwv4/yalexs2mqtt:v1.2.3` and `kwv4/yalexs2mqtt:latest` (multi-arch: `linux/amd64`, `linux/arm64`).
+Don't push version tags by hand. Dependabot pip and docker PRs merge and release themselves once the tests pass. `latest` is also rebuilt weekly.
 
 Required GitHub secrets: `DOCKERHUB_USER`, `DOCKERHUB_TOKEN`.
