@@ -4,13 +4,16 @@ on:
   pull_request:
     branches: [ main ]
   push:
-    tags:
-      - 'v[0-9]+.[0-9]+.[0-9]+'
+    branches: [ main ]
   # Weekly rebuild so upstream base image and unpinned dependency updates
   # reach `latest` even when there are no code changes.
   schedule:
     - cron: '0 6 * * 1'
   workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
 
 permissions:
   contents: write
@@ -18,12 +21,7 @@ permissions:
 
 jobs:
   validate:
-    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
-
-    env:
-      IMAGE_NAME: yalexs2mqtt
-      DOCKERHUB_USER: kwv4
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
@@ -59,7 +57,8 @@ jobs:
             "/venv/bin/pip install -q pytest pytest-asyncio && /venv/bin/python -m pytest -q -p no:cacheprovider tests"
 
   release:
-    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    needs: validate
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
 
     env:
@@ -71,68 +70,51 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Set up Python
-        uses: actions/setup-python@v7
-        with:
-          python-version: '3.12'
-
-      - name: Install dependencies
-        run: |
-          python -m venv venv
-          ./venv/bin/pip install -r requirements.txt
-          ./venv/bin/pip install pytest pytest-asyncio flake8
-
-      - name: Run lint
-        run: ./venv/bin/flake8 . --count --select=E9,F63,F7,F82 --show-source --statistics
-
-      - name: Run tests
-        run: ./venv/bin/pytest
-
-      # Run the suite inside the built image too: the base image tag floats
-      # (python:3-alpine), so this is the only run on the Python it ships.
-      - name: Build image for tests
-        run: docker build -t yalexs2mqtt:ci .
-
-      - name: Run tests in image
-        run: |
-          docker run --rm --user root -v "$PWD/tests:/app/tests:ro" \
-            --entrypoint sh yalexs2mqtt:ci -c \
-            "/venv/bin/pip install -q pytest pytest-asyncio && /venv/bin/python -m pytest -q -p no:cacheprovider tests"
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v4
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
-
+      # A merge that is due a release gets the next version. The weekly or a
+      # manual run with nothing new to release rebuilds `latest` only.
       - name: Determine version
         id: version
         run: |
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            echo "value=${GITHUB_REF#refs/tags/v}" >> "$GITHUB_OUTPUT"
+          tag="$(scripts/next-version.sh)"
+          if [ -n "$tag" ]; then
+            value="${tag#v}"
+          elif [ "$GITHUB_EVENT_NAME" != push ]; then
+            last="$(git tag -l 'v*' | sort -V | tail -n1)"
+            value="${last#v}-rebuild-$(date -u +%Y%m%d)"
           else
-            # Scheduled/manual rebuild: no new tag, so mark it against the
-            # last release plus the rebuild date.
-            last="$(git describe --tags --abbrev=0)"
-            echo "value=${last#v}-rebuild-$(date -u +%Y%m%d)" >> "$GITHUB_OUTPUT"
+            value=""
+            echo "No release needed"
           fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "value=$value" >> "$GITHUB_OUTPUT"
+
+      - name: Set up QEMU
+        if: steps.version.outputs.value != ''
+        uses: docker/setup-qemu-action@v4
+
+      - name: Set up Docker Buildx
+        if: steps.version.outputs.value != ''
+        uses: docker/setup-buildx-action@v4
 
       - name: Docker meta
+        if: steps.version.outputs.value != ''
         id: meta
         uses: docker/metadata-action@v6
         with:
           images: ${{ env.DOCKERHUB_USER }}/${{ env.IMAGE_NAME }}
           tags: |
-            type=semver,pattern={{version}}
+            type=raw,value=${{ steps.version.outputs.value }},enable=${{ steps.version.outputs.tag != '' }}
             type=raw,value=latest
 
       - name: Login to Docker Hub
+        if: steps.version.outputs.value != ''
         uses: docker/login-action@v4
         with:
           username: ${{ secrets.DOCKERHUB_USER }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Build and push Docker image
+        if: steps.version.outputs.value != ''
         uses: docker/build-push-action@v7
         with:
           context: .
@@ -143,3 +125,14 @@ jobs:
             VERSION=${{ steps.version.outputs.value }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+
+      # Tagged last, so a failed release can be re-run with the same version.
+      - name: Tag the release
+        if: steps.version.outputs.tag != ''
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git tag -a "$TAG" -m "Release $TAG"
+          git push origin "refs/tags/$TAG"

@@ -1,7 +1,7 @@
 version: 2
 updates:
   # requirements.txt is pinned; each weekly run bundles every pip bump into
-  # one PR. Merging it triggers auto-release.yml.
+  # one PR. Merging it makes a release.
   - package-ecosystem: "pip"
     directory: "/"
     schedule:
@@ -17,6 +17,9 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    # "ci:" updates don't make a release.
+    commit-message:
+      prefix: "ci"
     groups:
       github-actions:
         patterns: ["*"]
